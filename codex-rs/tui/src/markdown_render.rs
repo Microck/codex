@@ -11,6 +11,7 @@ use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_line;
 use codex_utils_string::normalize_markdown_hash_location_suffix;
 use dirs::home_dir;
+use pulldown_cmark::Alignment;
 use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::CowStr;
 use pulldown_cmark::Event;
@@ -27,6 +28,8 @@ use regex_lite::Regex;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use textwrap::Options as TextwrapOptions;
+use unicode_width::UnicodeWidthStr;
 use url::Url;
 
 struct MarkdownStyles {
@@ -108,6 +111,7 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
 ) -> Text<'static> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
     let parser = Parser::new_ext(input, options);
     let mut w = Writer::new(parser, width, cwd);
     w.run();
@@ -123,6 +127,32 @@ struct LinkState {
     /// When this is present, the markdown label is intentionally suppressed so the rendered
     /// transcript always reflects the real target path.
     local_target_display: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TableState {
+    alignments: Vec<Alignment>,
+    rows: Vec<TableRow>,
+    current_row: Vec<String>,
+    current_cell: String,
+    in_head: bool,
+    cell_open: bool,
+    link: Option<LinkState>,
+}
+
+impl TableState {
+    fn new(alignments: Vec<Alignment>) -> Self {
+        Self {
+            alignments,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TableRow {
+    cells: Vec<String>,
+    is_header: bool,
 }
 
 fn should_render_link_destination(dest_url: &str) -> bool {
@@ -161,6 +191,7 @@ where
     in_code_block: bool,
     code_block_lang: Option<String>,
     code_block_buffer: String,
+    table: Option<TableState>,
     wrap_width: Option<usize>,
     cwd: Option<PathBuf>,
     line_ends_with_local_link_target: bool,
@@ -191,6 +222,7 @@ where
             in_code_block: false,
             code_block_lang: None,
             code_block_buffer: String::new(),
+            table: None,
             wrap_width,
             cwd: cwd.map(Path::to_path_buf),
             line_ends_with_local_link_target: false,
@@ -267,6 +299,10 @@ where
                 };
                 self.start_codeblock(lang, indent)
             }
+            Tag::Table(alignments) => self.start_table(alignments),
+            Tag::TableHead => self.start_table_head(),
+            Tag::TableRow => self.start_table_row(),
+            Tag::TableCell => self.start_table_cell(),
             Tag::List(start) => self.start_list(start),
             Tag::Item => self.start_item(),
             Tag::Emphasis => self.push_inline_style(self.styles.emphasis),
@@ -275,10 +311,6 @@ where
             Tag::Link { dest_url, .. } => self.push_link(dest_url.to_string()),
             Tag::HtmlBlock
             | Tag::FootnoteDefinition(_)
-            | Tag::Table(_)
-            | Tag::TableHead
-            | Tag::TableRow
-            | Tag::TableCell
             | Tag::Image { .. }
             | Tag::MetadataBlock(_) => {}
         }
@@ -290,6 +322,10 @@ where
             TagEnd::Heading(_) => self.end_heading(),
             TagEnd::BlockQuote => self.end_blockquote(),
             TagEnd::CodeBlock => self.end_codeblock(),
+            TagEnd::Table => self.end_table(),
+            TagEnd::TableHead => self.end_table_head(),
+            TagEnd::TableRow => self.end_table_row(),
+            TagEnd::TableCell => self.end_table_cell(),
             TagEnd::List(_) => self.end_list(),
             TagEnd::Item => {
                 self.indent_stack.pop();
@@ -299,10 +335,6 @@ where
             TagEnd::Link => self.pop_link(),
             TagEnd::HtmlBlock
             | TagEnd::FootnoteDefinition
-            | TagEnd::Table
-            | TagEnd::TableHead
-            | TagEnd::TableRow
-            | TagEnd::TableCell
             | TagEnd::Image
             | TagEnd::MetadataBlock(_) => {}
         }
@@ -368,6 +400,10 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if self.in_table_cell() {
+            self.push_table_cell_text(text.as_ref());
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         if self.pending_marker_line {
             self.push_line(Line::default());
@@ -421,6 +457,10 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if self.in_table_cell() {
+            self.push_table_cell_text(code.as_ref());
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         if self.pending_marker_line {
             self.push_line(Line::default());
@@ -432,6 +472,10 @@ where
 
     fn html(&mut self, html: CowStr<'a>, inline: bool) {
         if self.suppressing_local_link_label() {
+            return;
+        }
+        if self.in_table_cell() {
+            self.push_table_cell_text(html.as_ref());
             return;
         }
         self.line_ends_with_local_link_target = false;
@@ -454,12 +498,20 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if self.in_table_cell() {
+            self.push_table_cell_text(" ");
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         self.push_line(Line::default());
     }
 
     fn soft_break(&mut self) {
         if self.suppressing_local_link_label() {
+            return;
+        }
+        if self.in_table_cell() {
+            self.push_table_cell_text(" ");
             return;
         }
         if self.line_ends_with_local_link_target {
@@ -570,6 +622,90 @@ where
         self.indent_stack.pop();
     }
 
+    fn start_table(&mut self, alignments: Vec<Alignment>) {
+        self.flush_current_line();
+        if self.needs_newline && !self.text.lines.is_empty() {
+            self.push_blank_line();
+        }
+        self.pending_marker_line = false;
+        self.needs_newline = false;
+        self.table = Some(TableState::new(alignments));
+    }
+
+    fn end_table(&mut self) {
+        if let Some(table) = self.table.take() {
+            self.render_table(table);
+            self.needs_newline = true;
+            self.pending_marker_line = false;
+        }
+    }
+
+    fn start_table_head(&mut self) {
+        if let Some(table) = self.table.as_mut() {
+            table.current_row.clear();
+            table.current_cell.clear();
+            table.cell_open = false;
+            table.link = None;
+            table.in_head = true;
+        }
+    }
+
+    fn end_table_head(&mut self) {
+        if let Some(table) = self.table.as_mut() {
+            if !table.current_row.is_empty() {
+                table.rows.push(TableRow {
+                    cells: std::mem::take(&mut table.current_row),
+                    is_header: true,
+                });
+            }
+            table.current_cell.clear();
+            table.cell_open = false;
+            table.link = None;
+            table.in_head = false;
+        }
+    }
+
+    fn start_table_row(&mut self) {
+        if let Some(table) = self.table.as_mut() {
+            table.current_row.clear();
+            table.current_cell.clear();
+            table.cell_open = false;
+            table.link = None;
+        }
+    }
+
+    fn end_table_row(&mut self) {
+        if let Some(table) = self.table.as_mut()
+            && !table.current_row.is_empty()
+        {
+            table.rows.push(TableRow {
+                cells: std::mem::take(&mut table.current_row),
+                is_header: table.in_head,
+            });
+        }
+    }
+
+    fn start_table_cell(&mut self) {
+        if let Some(table) = self.table.as_mut() {
+            table.current_cell.clear();
+            table.cell_open = true;
+            table.link = None;
+        }
+    }
+
+    fn end_table_cell(&mut self) {
+        if let Some(table) = self.table.as_mut()
+            && table.cell_open
+        {
+            table
+                .current_row
+                .push(normalize_table_cell_text(&table.current_cell));
+            table.current_cell.clear();
+            table.cell_open = false;
+            table.link = None;
+        }
+    }
+
     fn push_inline_style(&mut self, style: Style) {
         let current = self.inline_styles.last().copied().unwrap_or_default();
         let merged = current.patch(style);
@@ -582,7 +718,7 @@ where
 
     fn push_link(&mut self, dest_url: String) {
         let show_destination = should_render_link_destination(&dest_url);
-        self.link = Some(LinkState {
+        let link_state = LinkState {
             show_destination,
             local_target_display: if is_local_path_like_link(&dest_url) {
                 render_local_link_target(&dest_url, self.cwd.as_deref())
@@ -590,10 +726,31 @@ where
                 None
             },
             destination: dest_url,
-        });
+        };
+        if self.in_table_cell() {
+            if let Some(table) = self.table.as_mut() {
+                table.link = Some(link_state);
+            }
+        } else {
+            self.link = Some(link_state);
+        }
     }
 
     fn pop_link(&mut self) {
+        if self.in_table_cell() {
+            if let Some(table) = self.table.as_mut()
+                && let Some(link) = table.link.take()
+            {
+                if link.show_destination {
+                    table.current_cell.push_str(" (");
+                    table.current_cell.push_str(&link.destination);
+                    table.current_cell.push(')');
+                } else if let Some(local_target_display) = link.local_target_display {
+                    table.current_cell.push_str(&local_target_display);
+                }
+            }
+            return;
+        }
         if let Some(link) = self.link.take() {
             if link.show_destination {
                 self.push_span(" (".into());
@@ -618,10 +775,29 @@ where
     }
 
     fn suppressing_local_link_label(&self) -> bool {
+        if self
+            .table
+            .as_ref()
+            .and_then(|table| table.link.as_ref())
+            .and_then(|link| link.local_target_display.as_ref())
+            .is_some()
+        {
+            return true;
+        }
         self.link
             .as_ref()
             .and_then(|link| link.local_target_display.as_ref())
             .is_some()
+    }
+
+    fn in_table_cell(&self) -> bool {
+        self.table.as_ref().is_some_and(|table| table.cell_open)
+    }
+
+    fn push_table_cell_text(&mut self, text: &str) {
+        if let Some(table) = self.table.as_mut() {
+            table.current_cell.push_str(text);
+        }
     }
 
     fn flush_current_line(&mut self) {
@@ -653,11 +829,7 @@ where
 
     fn push_line(&mut self, line: Line<'static>) {
         self.flush_current_line();
-        let blockquote_active = self
-            .indent_stack
-            .iter()
-            .any(|ctx| ctx.prefix.iter().any(|s| s.content.contains('>')));
-        let style = if blockquote_active {
+        let style = if self.is_blockquote_active() {
             self.styles.blockquote
         } else {
             line.style
@@ -672,6 +844,54 @@ where
         self.line_ends_with_local_link_target = false;
 
         self.pending_marker_line = false;
+    }
+
+    fn render_table(&mut self, table: TableState) {
+        let col_count = table
+            .rows
+            .iter()
+            .map(|row| row.cells.len())
+            .max()
+            .unwrap_or(table.alignments.len());
+        if col_count == 0 {
+            return;
+        }
+
+        let mut rows = table.rows;
+        for row in &mut rows {
+            row.cells.resize(col_count, String::new());
+        }
+
+        let natural_widths = measure_table_column_widths(&rows, col_count);
+        let mut minimum_widths = vec![1; col_count];
+        for row in rows.iter().filter(|row| row.is_header) {
+            for (index, cell) in row.cells.iter().enumerate() {
+                minimum_widths[index] =
+                    minimum_widths[index].max(UnicodeWidthStr::width(cell.as_str().trim()));
+            }
+        }
+        let prefix = self.prefix_spans(/*pending_marker_line*/ false);
+        let prefix_width = prefix
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum::<usize>();
+        let available_width = self
+            .wrap_width
+            .map(|width| width.saturating_sub(prefix_width))
+            .filter(|width| *width > 0);
+        let widths = fit_table_column_widths(&natural_widths, &minimum_widths, available_width);
+        let rendered_lines = render_table_lines(&rows, &table.alignments, &widths);
+        let line_style = if self.is_blockquote_active() {
+            self.styles.blockquote
+        } else {
+            Style::default()
+        };
+
+        for rendered_line in rendered_lines {
+            let mut spans = prefix.clone();
+            spans.push(rendered_line.into());
+            self.text.lines.push(Line::from(spans).style(line_style));
+        }
     }
 
     fn push_span(&mut self, span: Span<'static>) {
@@ -723,6 +943,162 @@ where
         }
 
         prefix
+    }
+
+    fn is_blockquote_active(&self) -> bool {
+        self.indent_stack
+            .iter()
+            .any(|ctx| ctx.prefix.iter().any(|span| span.content.contains('>')))
+    }
+}
+
+fn normalize_table_cell_text(cell: &str) -> String {
+    cell.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+}
+
+fn measure_table_column_widths(rows: &[TableRow], col_count: usize) -> Vec<usize> {
+    let mut widths = vec![1; col_count];
+    for row in rows {
+        for (index, cell) in row.cells.iter().enumerate() {
+            for line in cell.lines() {
+                widths[index] = widths[index].max(UnicodeWidthStr::width(line.trim()));
+            }
+        }
+    }
+    widths
+}
+
+fn fit_table_column_widths(
+    widths: &[usize],
+    minimum_widths: &[usize],
+    available_width: Option<usize>,
+) -> Vec<usize> {
+    let mut fitted = widths.to_vec();
+    let Some(available_width) = available_width else {
+        return fitted;
+    };
+    while table_render_width(&fitted) > available_width {
+        let Some((index, widest_width)) = fitted
+            .iter()
+            .enumerate()
+            .filter(|(index, width)| **width > minimum_widths.get(*index).copied().unwrap_or(1))
+            .max_by_key(|(index, width)| {
+                (
+                    width.saturating_sub(minimum_widths.get(*index).copied().unwrap_or(1)),
+                    **width,
+                )
+            })
+        else {
+            let Some((index, widest_width)) =
+                fitted.iter().enumerate().max_by_key(|(_, width)| **width)
+            else {
+                break;
+            };
+            if *widest_width <= 1 {
+                break;
+            }
+            fitted[index] -= 1;
+            continue;
+        };
+        if *widest_width <= 1 {
+            break;
+        }
+        fitted[index] -= 1;
+    }
+    fitted
+}
+
+fn table_render_width(widths: &[usize]) -> usize {
+    widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 3
+}
+
+fn render_table_lines(
+    rows: &[TableRow],
+    alignments: &[Alignment],
+    widths: &[usize],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let header_rows = rows.iter().take_while(|row| row.is_header).count();
+
+    for (row_index, row) in rows.iter().enumerate() {
+        let wrapped_cells = row
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| wrap_table_cell(cell, widths[index]))
+            .collect::<Vec<_>>();
+        let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1);
+
+        for line_index in 0..row_height {
+            let columns = wrapped_cells
+                .iter()
+                .enumerate()
+                .map(|(column_index, cell_lines)| {
+                    let cell_line = cell_lines.get(line_index).map(String::as_str).unwrap_or("");
+                    pad_table_cell(
+                        cell_line,
+                        widths[column_index],
+                        alignments
+                            .get(column_index)
+                            .copied()
+                            .unwrap_or(Alignment::None),
+                    )
+                })
+                .collect::<Vec<_>>();
+            lines.push(columns.join(" | "));
+        }
+
+        if header_rows > 0 && row_index + 1 == header_rows {
+            lines.push(
+                widths
+                    .iter()
+                    .map(|width| "-".repeat(*width))
+                    .collect::<Vec<_>>()
+                    .join("-+-"),
+            );
+        }
+    }
+
+    lines
+}
+
+fn wrap_table_cell(cell: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in cell.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let options = TextwrapOptions::new(width).break_words(true);
+        lines.extend(
+            textwrap::wrap(trimmed, options)
+                .into_iter()
+                .map(std::borrow::Cow::into_owned),
+        );
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn pad_table_cell(cell: &str, width: usize, alignment: Alignment) -> String {
+    let cell_width = UnicodeWidthStr::width(cell);
+    let padding = width.saturating_sub(cell_width);
+    match alignment {
+        Alignment::Right => format!("{}{}", " ".repeat(padding), cell),
+        Alignment::Center => {
+            let left_padding = padding / 2;
+            let right_padding = padding - left_padding;
+            format!(
+                "{}{}{}",
+                " ".repeat(left_padding),
+                cell,
+                " ".repeat(right_padding)
+            )
+        }
+        Alignment::None | Alignment::Left => format!("{cell}{}", " ".repeat(padding)),
     }
 }
 

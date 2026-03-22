@@ -8,6 +8,7 @@ use std::path::Path;
 use crate::markdown_render::COLON_LOCATION_SUFFIX_RE;
 use crate::markdown_render::HASH_LOCATION_SUFFIX_RE;
 use crate::markdown_render::render_markdown_text;
+use crate::markdown_render::render_markdown_text_with_width;
 use crate::markdown_render::render_markdown_text_with_width_and_cwd;
 use insta::assert_snapshot;
 
@@ -1099,6 +1100,57 @@ fn code_block_inside_unordered_list_item_multiple_lines() {
         })
         .collect();
     assert_eq!(lines, vec!["- Item", "", "  first", "  second"]);
+}
+
+#[test]
+fn table_renders_as_aligned_columns() {
+    let md = "| Left | Center | Right |\n|:-----|:------:|------:|\n| a | b | c |\n";
+    let text = render_markdown_text(md);
+    let lines: Vec<String> = text
+        .lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.clone())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Left | Center | Right".to_string(),
+            "-----+--------+------".to_string(),
+            "a    |   b    |     c".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn table_wraps_cells_to_available_width() {
+    let md = "| Left | Right |\n| ---- | ----- |\n| very long content | value |\n";
+    let text = render_markdown_text_with_width(md, Some(12));
+    let lines: Vec<String> = text
+        .lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.clone())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Left | Right".to_string(),
+            "-----+------".to_string(),
+            "very | value".to_string(),
+            "long |      ".to_string(),
+            "cont |      ".to_string(),
+            "ent  |      ".to_string(),
+        ]
+    );
 }
 
 #[test]
